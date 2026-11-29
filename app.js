@@ -143,6 +143,16 @@ async function fetchAll(t) {
   }
   return out;
 }
+// Background refreshes must never replace what was just saved: each write bumps W.gen,
+// and a refresh that overlaps a write (started before it, or while one is running) is discarded.
+const W = { gen: 0, busy: 0 };
+async function writing(fn) { W.busy++; W.gen++; try { return await fn(); } finally { W.busy--; W.gen++; } }
+async function freshFetch(tables) {
+  const g = W.gen; if (W.busy) return null;
+  const got = {}; for (const t of tables) got[t] = await fetchAll(t);
+  if (W.busy || W.gen !== g) return null;          // a save happened meanwhile: this copy is stale
+  Object.assign(S.d, got); return got;
+}
 const DB = {
   saveDemo() { LS.set('money-demo-db', S.d); },
   async load() {
@@ -157,7 +167,7 @@ const DB = {
       if (t === 'inbox') out = out.map(demoSanitize).filter(Boolean);   // same rules as the database trigger
       S.d[t].push(...out); this.saveDemo(); return out;
     }
-    const { data, error } = await S.sb.from(t).insert(rows).select();
+    const { data, error } = await writing(() => S.sb.from(t).insert(rows).select());
     if (error) throw error;
     S.d[t].push(...data); return data;      // inbox rows the trigger drops come back as nothing
   },
@@ -168,12 +178,12 @@ const DB = {
       if (t === 'inbox' && row.status === 'new' && patch.status && patch.status !== 'new') Object.assign(row, { title: null, body: null, reviewed_at: new Date().toISOString() });
       Object.assign(row, patch); this.saveDemo(); return row;
     }
-    const { data, error } = await S.sb.from(t).update(patch).eq('id', id).select().single();
+    const { data, error } = await writing(() => S.sb.from(t).update(patch).eq('id', id).select().single());
     if (error) throw error;
     if (i >= 0) S.d[t][i] = data; return data;
   },
   async remove(t, id) {
-    if (!isDemo()) { const { error } = await S.sb.from(t).delete().eq('id', id); if (error) throw error; }
+    if (!isDemo()) { const { error } = await writing(() => S.sb.from(t).delete().eq('id', id)); if (error) throw error; }
     S.d[t] = S.d[t].filter(r => r.id !== id);
     if (isDemo()) this.saveDemo();
   },
@@ -1949,8 +1959,8 @@ const A = {
     render(); toast('Copied ' + monthName(prev) + "'s budget");
   },
   // review tray
-  async acceptInbox(el) { await acceptOne(S.d.inbox.find(i => i.id === el.dataset.id)); render(); toast('Approved and added'); },
-  async acceptAll() { let n = 0; for (const it of newInbox()) if (inboxCheck(it).ready) { await acceptOne(it); n++; } render(); toast(`Approved ${n}`); },
+  async acceptInbox(el) { if (el.disabled) return; el.disabled = true; await acceptOne(S.d.inbox.find(i => i.id === el.dataset.id)); render(); toast('Approved and added'); },
+  async acceptAll(el) { if (el?.disabled) return; if (el) el.disabled = true; let n = 0; for (const it of newInbox()) if (inboxCheck(it).ready) { await acceptOne(it); n++; } render(); toast(`Approved ${n}`); },
   editInbox(el) {
     const it0 = S.d.inbox.find(i => i.id === el.dataset.id);
     if (it0 && sourceOf(it0) !== 'bank') {
@@ -2028,7 +2038,17 @@ const A = {
     location.reload();
   },
 };
+const accepting = new Set();
 async function acceptOne(it) {
+  if (!it || accepting.has(it.id) || it.status !== 'new') return;
+  accepting.add(it.id);
+  try { return await acceptOnce(it); } finally { accepting.delete(it.id); }
+}
+async function acceptOnce(it) {
+  // already booked (an earlier tap, another device): just close the notification
+  let prior = S.d.transactions.find(t => t.inbox_id === it.id);
+  if (!prior && !isDemo()) { const { data } = await S.sb.from('transactions').select('*').eq('inbox_id', it.id).limit(1); prior = data?.[0]; if (prior) S.d.transactions.push(prior); }
+  if (prior) return safe(() => DB.update('inbox', it.id, { status: 'done', transaction_id: prior.id }));
   const { p, a, date, xfer, ready, split } = inboxCheck(it); if (!p.ok || !a || !ready) return;
   const note = p.party || it.title || BANKS[bankOf(it)]?.name;
   if (!xfer && (p.cashback || split)) return safe(async () => {
@@ -2038,7 +2058,7 @@ async function acceptOne(it) {
     } else {
       const b = split.bill;
       [first] = await DB.insert('transactions', { kind: 'expense', amount: split.base, date, account_id: a.id, note: b ? b.name : note, category_id: b?.category_id || guessCategory(note, 'expense'), tag: b?.tag || 'personal', inbox_id: it.id, bill_id: b?.id || null });
-      await DB.insert('transactions', { kind: 'expense', amount: split.fee, date, account_id: a.id, note: `${b ? b.name : note} fee`, category_id: await catFor('expense', 'Fees', '🧾'), tag: b?.tag || 'personal' });
+      await DB.insert('transactions', { kind: 'expense', amount: split.fee, date, account_id: a.id, note: `${b ? b.name : note} fee`, category_id: await catFor('expense', 'Fees', '🧾'), tag: b?.tag || 'personal' });   // fee rows stay without inbox_id so the bill row is the one linked
       if (b) await DB.update('bills', b.id, b.repeat === 'none' ? { active: false, last_paid: date } : { due_date: nextDate(b.due_date, b.repeat) || b.due_date, last_paid: date });
     }
     await DB.update('inbox', it.id, { status: 'done', transaction_id: first.id });
@@ -2172,7 +2192,7 @@ async function boot() {
   autoLinkPaid();
   if (!isDemo()) setInterval(async () => {
     if (document.hidden || $('#modal-root').innerHTML) return;
-    try { const before = newInbox().length; S.d.inbox = await fetchAll('inbox'); await autoLinkPaid(); if (newInbox().length !== before) render(); } catch { /* offline */ }
+    try { const before = newInbox().length; if (!await freshFetch(['inbox'])) return; await autoLinkPaid(); if (newInbox().length !== before) render(); } catch { /* offline */ }
   }, 60000);
 }
 // Auto-update: phones keep an old copy of the page for a while. On open (and when the app comes back
@@ -2194,7 +2214,7 @@ let lastSync = Date.now();
 async function resync() {
   if (isDemo() || !S.sb || !S.user || Date.now() - lastSync < 20000 || $('#modal-root').innerHTML) return;
   lastSync = Date.now();
-  try { for (const t of TABLES) S.d[t] = await fetchAll(t); render(); } catch { /* offline: keep what's on screen */ }
+  try { if (await freshFetch(TABLES)) render(); else lastSync = 0; } catch { /* offline: keep what's on screen */ }
 }
 // Exchange rates: the daily market rate (European Central Bank, via Frankfurter), at most every 6 hours.
 async function refreshRates() {
