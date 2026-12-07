@@ -410,7 +410,8 @@ function tagFor(accountId, note, kind) {
   const n = norm(note);
   if (n) for (let i = S.d.transactions.length - 1; i >= 0; i--) {   // he already decided this one before
     const t = S.d.transactions[i];
-    if (t.kind === kind && t.tag && norm(t.note) === n && (!isBizAcct(accountId) || isBizAcct(t.account_id))) return { tag: t.tag, sure: true };
+    // only choices made since Dec 7 2026: before that, approvals were saved as personal by default
+    if (t.kind === kind && t.tag && norm(t.note) === n && (t.created_at || '') >= '2026-12-07' && (!isBizAcct(accountId) || isBizAcct(t.account_id))) return { tag: t.tag, sure: true };
   }
   if (DAYBREAK_WORDS.test(note || '')) return { tag: 'daybreak', sure: true };
   if (!isBizAcct(accountId)) return { tag: 'personal', sure: true };
