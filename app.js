@@ -395,6 +395,30 @@ function guessCategory(note, kind) {
   return null;
 }
 
+// ---------- Daybreak or personal ----------
+// Daybreak's own account(s): everything spent there counts as Daybreak unless it looks personal.
+// Saved in his Scry login (user_metadata.daybreak_accounts); until he picks, GoTyme is Daybreak's (Blu, Dec 7 2026).
+const bizAccts = () => {
+  const saved = isDemo() ? S.settings.daybreakAccounts : S.user?.user_metadata?.daybreak_accounts;
+  return Array.isArray(saved) ? saved : S.d.accounts.filter(a => a.bank === 'gotyme' && !a.archived).map(a => a.id);
+};
+const isBizAcct = id => !!id && bizAccts().includes(id);
+const DAYBREAK_WORDS = /daybreak|claude|anthropic|elevenlabs|kling|cloudflare|supabase|telnyx|retell|namecheap|hostinger|meta ads|facebook ads|linkedin premium/i;
+const PERSONAL_CATS = /food|grocer|dining|transport|family|health|personal care|shopping|fun|rent|gifts|utilities|phone/i;
+// → { tag, sure }. Not sure = ask him (no auto-save).
+function tagFor(accountId, note, kind) {
+  const n = norm(note);
+  if (n) for (let i = S.d.transactions.length - 1; i >= 0; i--) {   // he already decided this one before
+    const t = S.d.transactions[i];
+    if (t.kind === kind && t.tag && norm(t.note) === n && (!isBizAcct(accountId) || isBizAcct(t.account_id))) return { tag: t.tag, sure: true };
+  }
+  if (DAYBREAK_WORDS.test(note || '')) return { tag: 'daybreak', sure: true };
+  if (!isBizAcct(accountId)) return { tag: 'personal', sure: true };
+  const c = cat(guessCategory(note, kind));
+  if (kind === 'expense' && c && PERSONAL_CATS.test(c.name)) return { tag: 'daybreak', sure: false };   // GoTyme, but looks personal
+  return { tag: 'daybreak', sure: kind === 'expense' };   // money coming into Daybreak's account: ask what it was
+}
+
 // ---------- notification reader ----------
 // A text whose sender is the bank itself ("GCash": "Your payment of P976.90 to Grab…") counts as that bank.
 const SMS_BANK = { gcash: /^\s*gcash\b/i, maribank: /^\s*mari\s?bank\b/i, gotyme: /^\s*go\s?tyme\b/i, wise: /^\s*wise\b/i };
@@ -531,11 +555,25 @@ function inboxCheck(it) {
     const near = S.d.bills.filter(b => b.active && Math.abs(daysBetween(b.due_date, date)) <= 12);
     const named = near.find(b => p.party && (norm(p.party).includes(norm(b.name)) || norm(b.name).includes(norm(p.party))));
     const bill = (named && p.amount - num(named.amount) >= 0 && p.amount - num(named.amount) <= 30 ? named : null)
-      || near.find(b => p.amount - num(b.amount) > 0.004 && p.amount - num(b.amount) <= 30);
-    if (bill) split = { bill, base: num(bill.amount), fee: Math.round((p.amount - num(bill.amount)) * 100) / 100 };
+      || (guessCategory(p.party, 'expense') ? null   // a known shop (Jollibee) is never a bill guessed from the amount
+        : near.find(b => p.amount - num(b.amount) > 0.004 && p.amount - num(b.amount) <= 30));
+    if (bill) split = { bill, named: bill === named, base: num(bill.amount), fee: Math.round((p.amount - num(bill.amount)) * 100) / 100 };
     else if (p.fee) split = { bill: null, base: Math.round((p.amount - p.fee) * 100) / 100, fee: p.fee };
   }
-  return { p, a, date, dup, curMismatch, split, ready: p.ok && a && !dup && !curMismatch };
+  const note = split?.bill ? split.bill.name : p.party || it.title || '';
+  const tg = p.cashback ? { tag: 'personal', sure: true } : split?.bill ? { tag: split.bill.tag || 'personal', sure: true } : tagFor(a?.id, note, p.kind);
+  return { p, a, date, dup, curMismatch, split, tg, ready: p.ok && a && !dup && !curMismatch };
+}
+// Sure enough to save without asking: an own transfer with both sides known, a cashback, a bill payment,
+// payroll from a known employer, or a spend whose category and Daybreak/personal are both known.
+function confident(it) {
+  if (sourceOf(it) !== 'bank') return false;
+  const c = inboxCheck(it); if (!c.ready) return false;
+  if (c.xfer) return true;
+  if (c.p.cashback || (c.split?.bill && c.split.named)) return true;   // a bill guessed from the amount alone still asks
+  if (c.split) return false;
+  if (c.p.payer && incomes().some(x => norm(x.name).includes(norm(c.p.payer)))) return true;
+  return !!(c.tg?.sure && guessCategory(c.p.party || it.title, c.p.kind));
 }
 // Cashback and fees get their own categories (made once, on first use).
 async function catFor(kind, name, icon) {
@@ -849,7 +887,8 @@ function reviewRow(it) {
       <div class="main"><div class="t">${esc(title)}</div><div class="s"><span class="st ${st}">${esc(status)}</span><span class="when">${src === 'email' ? 'Email' : 'Text'} · ${esc(timeOf(it.received_at))}</span></div></div>
       <div class="amt">${p.amount != null ? (p.kind === 'billpaid' ? '−' : '') + money(p.amount, p.currency) : '<span class="faint">Amount?</span>'}</div><div class="ra"><button class="rbtn hov" data-a="ignoreInbox" data-id="${it.id}" aria-label="Dismiss">${IC('x', 'sm')}</button></div></div>`;
   }
-  const { p, a, dup, curMismatch, ready, xfer, counted } = inboxCheck(it), bk = bankOf(it), bank = BANKS[bk];
+  const { p, a, dup, curMismatch, xfer, counted, tg } = inboxCheck(it), bk = bankOf(it), bank = BANKS[bk];
+  const ready = inboxCheck(it).ready && (xfer || !tg || tg.sure);   // unsure Daybreak/personal: tap to choose
   let title, amtTxt = '', amtCls = '', status = '', st = '';
   if (!p.ok) { title = it.title || 'Notification'; status = "Couldn't read this one"; st = 'risk'; }
   else if (xfer) {
@@ -867,7 +906,8 @@ function reviewRow(it) {
     else if (dup) { status = 'Possible duplicate'; st = 'risk'; }
     else if (p.cashback) status = 'Cashback';
     else if (inboxCheck(it).split) { const sp = inboxCheck(it).split; status = `${sp.bill ? sp.bill.name : 'Payment'} ${money(sp.base)} + ${money(sp.fee)} fee`; }
-    else status = [g?.name, a.name].filter(Boolean).join(' · ');
+    else if (tg && !tg.sure) { status = 'Daybreak or personal?'; st = 'ask'; }
+    else status = [g?.name, a.name, tg?.tag === 'daybreak' ? 'Daybreak' : ''].filter(Boolean).join(' · ');
   }
   const logo = BANK_LOGO[bk] ? `<img src="${BANK_LOGO[bk]}" alt="" width="40" height="40">` : `<span>${esc((bank?.name || it.app || '?')[0])}</span>`;
   const acts = counted ? `<button class="rbtn" data-a="ignoreInbox" data-id="${it.id}" aria-label="Dismiss">${IC('x', 'sm')}</button>`
@@ -1449,7 +1489,7 @@ function txForm(t = {}, ctx = {}) {
     <label class="f">Note<input name="note" value="${esc(t.note || '')}" placeholder="e.g. Jollibee, Meralco, padala" autocomplete="off"></label>
     <div class="two"><label class="f">Date<input type="date" name="date" value="${t.date || today()}"></label>
       <div class="f" style="justify-content:flex-end"><div class="quickdates"><button type="button" data-a="setDate" data-v="0">Today</button><button type="button" data-a="setDate" data-v="-1">Yesterday</button></div></div></div>
-    ${segTag(t.tag || 'personal')}
+    ${segTag(t.tag || (kind === 'transfer' ? 'personal' : tagFor(accId, t.note, kind).tag))}
     ${ctx.raw ? `<details class="orig"><summary>Original notification</summary><div>${esc(ctx.raw)}</div></details>` : ''}
   </form>`, `${t.id ? '<button class="btn danger left" data-a="delTx" data-id="' + t.id + '">Delete</button>' : ''}${ctx.inboxId ? `<button class="btn ghost left" data-a="ignoreInbox" data-id="${ctx.inboxId}">Dismiss</button>` : `<button class="btn ghost" data-a="close">Cancel</button>`}<button class="btn pri" id="saveTxBtn" data-a="saveTx" data-id="${t.id || ''}">Save</button>`);
   syncTxForm();
@@ -1477,6 +1517,7 @@ function accountForm(a = {}) {
     <label class="f">Starting balance<input name="opening_balance" inputmode="decimal" value="${a.opening_balance != null ? num(a.opening_balance).toFixed(2) : ''}" placeholder="What it holds today"></label>
     <div class="hint" style="margin-top:-8px">For a credit card or loan, enter what you owe as a minus number, e.g. -8500.</div>
     <label class="f">Auto-detect from phone notifications<select name="bank"><option value="">Off (manual only)</option>${Object.entries(BANKS).map(([k, v]) => `<option value="${k}" ${a.bank === k ? 'selected' : ''}>${v.name}</option>`).join('')}</select></label>
+    <label class="row small muted" style="gap:8px"><input type="checkbox" name="biz" ${(a.id ? isBizAcct(a.id) : false) ? 'checked' : ''}> Daybreak's account: spending here counts as Daybreak</label>
   </form>`, `${a.id ? `<button class="btn danger left" data-a="archiveAccount" data-id="${a.id}">Archive</button><button class="btn" data-a="matchAccount" data-id="${a.id}">Match balance</button>` : ''}<button class="btn ghost" data-a="close">Cancel</button><button class="btn pri" data-a="saveAccount" data-id="${a.id || ''}">Save account</button>`);
 }
 
@@ -1863,7 +1904,15 @@ const A = {
   async saveAccount(el) {
     const v = form('#accf'); if (!v.name.trim()) return toast('Give the account a name');
     const row = { name: v.name.trim(), type: v.type, currency: v.currency, opening_balance: amt(v.opening_balance), bank: v.bank || null };
-    await safe(() => el.dataset.id ? DB.update('accounts', el.dataset.id, row) : DB.insert('accounts', { ...row, sort: S.d.accounts.length + 1 }));
+    const biz = !!$('#accf').biz?.checked;
+    await safe(async () => {
+      const saved = el.dataset.id ? await DB.update('accounts', el.dataset.id, row) : (await DB.insert('accounts', { ...row, sort: S.d.accounts.length + 1 }))[0];
+      if (saved && biz !== isBizAcct(saved.id)) {
+        const list = biz ? [...bizAccts(), saved.id] : bizAccts().filter(x => x !== saved.id);
+        if (isDemo()) { S.settings.daybreakAccounts = list; saveSettings(); }
+        else { const { data, error } = await S.sb.auth.updateUser({ data: { daybreak_accounts: list } }); if (error) throw error; S.user = data.user; }
+      }
+    });
     closeModal(); render();
   },
   async archiveAccount(el) { if (!confirm('Archive this account? Its history stays.')) return; await safe(() => DB.update('accounts', el.dataset.id, { archived: true })); closeModal(); render(); },
@@ -1960,7 +2009,7 @@ const A = {
   },
   // review tray
   async acceptInbox(el) { if (el.disabled) return; el.disabled = true; await acceptOne(S.d.inbox.find(i => i.id === el.dataset.id)); render(); toast('Approved and added'); },
-  async acceptAll(el) { if (el?.disabled) return; if (el) el.disabled = true; let n = 0; for (const it of newInbox()) if (inboxCheck(it).ready) { await acceptOne(it); n++; } render(); toast(`Approved ${n}`); },
+  async acceptAll(el) { if (el?.disabled) return; if (el) el.disabled = true; let n = 0; for (const it of newInbox()) { const c = inboxCheck(it); if (c.ready && (c.xfer || !c.tg || c.tg.sure)) { await acceptOne(it); n++; } } render(); toast(`Approved ${n}`); },
   editInbox(el) {
     const it0 = S.d.inbox.find(i => i.id === el.dataset.id);
     if (it0 && sourceOf(it0) !== 'bank') {
@@ -1975,7 +2024,7 @@ const A = {
     const raw = [it.title, it.body].filter(Boolean).join(' · '), date = iso(new Date(it.received_at));
     if (xfer) return txForm({ kind: 'transfer', amount: p.amount, account_id: xfer.from?.id, to_account_id: xfer.to?.id, date, note: 'Transfer', tag: 'personal' }, { inboxId: it.id, raw });
     const kind = p.kind || 'expense', note = p.party || (it.title || '').slice(0, 60);
-    txForm({ kind, amount: p.amount, account_id: a?.id, date, note, category_id: guessCategory(note, kind), tag: 'personal' },
+    txForm({ kind, amount: p.amount, account_id: a?.id, date, note, category_id: guessCategory(note, kind), tag: tagFor(a?.id, note, kind).tag },
       { inboxId: it.id, raw });
   },
   async ignoreInbox(el) { await safe(() => DB.update('inbox', el.dataset.id, { status: 'ignored' })); if ($('.modal')) { txCtx = null; closeModal(); } render(); toast('Dismissed. Its text is cleared.'); },
@@ -2049,16 +2098,16 @@ async function acceptOnce(it) {
   let prior = S.d.transactions.find(t => t.inbox_id === it.id);
   if (!prior && !isDemo()) { const { data } = await S.sb.from('transactions').select('*').eq('inbox_id', it.id).limit(1); prior = data?.[0]; if (prior) S.d.transactions.push(prior); }
   if (prior) return safe(() => DB.update('inbox', it.id, { status: 'done', transaction_id: prior.id }));
-  const { p, a, date, xfer, ready, split } = inboxCheck(it); if (!p.ok || !a || !ready) return;
-  const note = p.party || it.title || BANKS[bankOf(it)]?.name;
+  const { p, a, date, xfer, ready, split, tg } = inboxCheck(it); if (!p.ok || !a || !ready) return;
+  const note = p.party || it.title || BANKS[bankOf(it)]?.name, tag = tg?.tag || 'personal';
   if (!xfer && (p.cashback || split)) return safe(async () => {
     let first;
     if (p.cashback) {
       [first] = await DB.insert('transactions', { kind: 'income', amount: p.amount, date, account_id: a.id, note: `${BANKS[bankOf(it)]?.name || ''} cashback`.trim(), category_id: await catFor('income', 'Cashback', '🎁'), tag: 'personal', inbox_id: it.id });
     } else {
       const b = split.bill;
-      [first] = await DB.insert('transactions', { kind: 'expense', amount: split.base, date, account_id: a.id, note: b ? b.name : note, category_id: b?.category_id || guessCategory(note, 'expense'), tag: b?.tag || 'personal', inbox_id: it.id, bill_id: b?.id || null });
-      await DB.insert('transactions', { kind: 'expense', amount: split.fee, date, account_id: a.id, note: `${b ? b.name : note} fee`, category_id: await catFor('expense', 'Fees', '🧾'), tag: b?.tag || 'personal' });   // fee rows stay without inbox_id so the bill row is the one linked
+      [first] = await DB.insert('transactions', { kind: 'expense', amount: split.base, date, account_id: a.id, note: b ? b.name : note, category_id: b?.category_id || guessCategory(note, 'expense'), tag: b?.tag || tag, inbox_id: it.id, bill_id: b?.id || null });
+      await DB.insert('transactions', { kind: 'expense', amount: split.fee, date, account_id: a.id, note: `${b ? b.name : note} fee`, category_id: await catFor('expense', 'Fees', '🧾'), tag: b?.tag || tag });   // fee rows stay without inbox_id so the bill row is the one linked
       if (b) await DB.update('bills', b.id, b.repeat === 'none' ? { active: false, last_paid: date } : { due_date: nextDate(b.due_date, b.repeat) || b.due_date, last_paid: date });
     }
     await DB.update('inbox', it.id, { status: 'done', transaction_id: first.id });
@@ -2066,7 +2115,7 @@ async function acceptOnce(it) {
   await safe(async () => {
     const row = xfer
       ? { kind: 'transfer', amount: p.amount, date, account_id: xfer.from.id, to_account_id: xfer.to.id, note: `Transfer to ${xfer.to.name}`, tag: 'personal', inbox_id: it.id }
-      : { kind: p.kind, amount: p.amount, date, account_id: a.id, note, category_id: guessCategory(note, p.kind), tag: 'personal', inbox_id: it.id };
+      : { kind: p.kind, amount: p.amount, date, account_id: a.id, note, category_id: guessCategory(note, p.kind), tag, inbox_id: it.id };
     const src = !xfer && p.payer ? incomes().find(x => norm(x.name).includes(norm(p.payer))) : null;
     if (src) { row.note = src.name; row.category_id = row.category_id || (catsOf('income').find(c => /salary|pay|wage|freelance|work/i.test(c.name)) || {}).id || null; row.tag = src.tag || 'personal'; }
     const [t] = await DB.insert('transactions', row);
@@ -2076,6 +2125,28 @@ async function acceptOnce(it) {
       await saveIncomes(incomes().map(x => x.id === src.id ? { ...x, next: d || x.next } : x));
     }
   });
+}
+// Auto-save (Blu, Dec 7 2026): confident items book themselves; unclear ones stay in To review.
+// Each item is claimed in the database first (new → done only if still new), so phone and PC never both book it.
+let autoBusy = false;
+async function autoSave() {
+  if (autoBusy || $('#modal-root').innerHTML) return 0;
+  autoBusy = true; let n = 0;
+  try {
+    for (const it of newInbox()) {
+      if (!confident(it)) continue;
+      const keep = { title: it.title, body: it.body };
+      if (!isDemo()) {
+        const { data, error } = await writing(() => S.sb.from('inbox').update({ status: 'done' }).eq('id', it.id).eq('status', 'new').select('id'));
+        if (error || !data?.length) continue;               // another device got it first
+      }
+      await acceptOne(it);
+      if (S.d.transactions.some(t => t.inbox_id === it.id)) { n++; continue; }
+      if (!isDemo()) await safe(() => DB.update('inbox', it.id, { status: 'new', ...keep }));   // booking failed: put it back
+    }
+  } finally { autoBusy = false; }
+  if (n) { render(); toast(`Scry saved ${n} for you`); }
+  return n;
 }
 async function setBudget(cid, amount) {
   const ex = budgetFor(S.month, cid);
@@ -2096,6 +2167,7 @@ document.addEventListener('click', async ev => {
   const segBtn = ev.target.closest('[data-seg] button');
   if (segBtn) {
     const seg = segBtn.parentElement; seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === segBtn));
+    if (seg.dataset.seg === 'tag' && $('#txf')) $('#txf').dataset.tagTouched = '1';
     if (seg.dataset.seg === 'kind') {
       const f = $('#txf'); f.dataset.kind = segBtn.dataset.v;
       if (segBtn.dataset.v !== 'transfer') f.category_id.innerHTML = catOptions(segBtn.dataset.v, f.category_id.value);
@@ -2138,7 +2210,14 @@ document.addEventListener('change', async ev => {
     S.user = data.user; render(); toast('Saved to your Scry profile');
   }
   else if (c === 'rate') { const v = num(el.value); if (v > 0) S.settings.rates[el.dataset.cur] = v; else delete S.settings.rates[el.dataset.cur]; saveSettings(); }
-  else if ($('#txf') && (el.name === 'account_id' || el.name === 'to_account_id' || el.name === 'category_id')) syncTxForm();
+  else if ($('#txf') && (el.name === 'account_id' || el.name === 'to_account_id' || el.name === 'category_id')) {
+    const f = $('#txf');   // picking Daybreak's account flips a new entry to Daybreak, unless he already chose
+    if (el.name === 'account_id' && !f.dataset.tagTouched && f.dataset.kind !== 'transfer' && !$('#saveTxBtn')?.dataset.id) {
+      const t = tagFor(f.account_id.value, f.note.value, f.dataset.kind).tag;
+      document.querySelectorAll('[data-seg="tag"] button').forEach(b => b.classList.toggle('on', b.dataset.v === t));
+    }
+    syncTxForm();
+  }
   else if (el.id === 'impFile' && el.files[0]) { const text = await el.files[0].text(); imp.rows = parseCSV(text.replace(/^﻿/, '')); imp.map = null; imp.file = el.files[0].name; if (imp.rows.length < 2) { imp.rows = null; return toast('That file looks empty'); } renderImport(); }
   else if (el.dataset.imp) { imp.map[el.dataset.imp] = el.dataset.imp === 'fmt' ? el.value : Number(el.value); renderImport(); }
   else if (el.id === 'impAcc') { imp.acc = el.value; if (imp.rows) renderImport(); }
@@ -2189,10 +2268,10 @@ async function boot() {
   try { await DB.load(); await seedIfEmpty(); await loadKeyStatus(); }
   catch (e) { console.error(e); return gate(`<p class="warn">Could not load your data: ${esc(e.message || e)}</p><p class="xs muted">If this is a new project, run schema.sql in the Supabase SQL editor first.</p><button class="btn" data-a="disconnect">Back</button>`); }
   render(); checkPaying();
-  autoLinkPaid();
+  autoLinkPaid().then(autoSave);
   if (!isDemo()) setInterval(async () => {
     if (document.hidden || $('#modal-root').innerHTML) return;
-    try { const before = newInbox().length; if (!await freshFetch(['inbox'])) return; await autoLinkPaid(); if (newInbox().length !== before) render(); } catch { /* offline */ }
+    try { const before = newInbox().length; if (!await freshFetch(['inbox'])) return; await autoLinkPaid(); await autoSave(); if (newInbox().length !== before) render(); } catch { /* offline */ }
   }, 60000);
 }
 // Auto-update: phones keep an old copy of the page for a while. On open (and when the app comes back
@@ -2214,7 +2293,7 @@ let lastSync = Date.now();
 async function resync() {
   if (isDemo() || !S.sb || !S.user || Date.now() - lastSync < 20000 || $('#modal-root').innerHTML) return;
   lastSync = Date.now();
-  try { if (await freshFetch(TABLES)) render(); else lastSync = 0; } catch { /* offline: keep what's on screen */ }
+  try { if (await freshFetch(TABLES)) { render(); await autoSave(); } else lastSync = 0; } catch { /* offline: keep what's on screen */ }
 }
 // Exchange rates: the daily market rate (European Central Bank, via Frankfurter), at most every 6 hours.
 async function refreshRates() {
